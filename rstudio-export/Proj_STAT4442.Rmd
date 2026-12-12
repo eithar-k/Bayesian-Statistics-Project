@@ -1,0 +1,218 @@
+---
+title: "Project_STAT4442_140554"
+author: "Eithar Al Kindi_140554"
+date: "2026-12-05"
+output:
+  pdf_document: default
+  html_document: default
+editor_options:
+  markdown:
+    wrap: sentence
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+
+library(rjags)
+library(coda)
+set.seed(123)
+```
+
+# c) Data Simulation & Graphical Model Diagnostics:
+
+To simulate from $g$ we use the inverse CDF method.
+
+If $U\sim U(0,1)$ and $U=\sin(\frac{\pi}{2}\Phi(z))$, then
+
+$$z=\Phi^{-1}\Big(\frac{2}{\pi}\arcsin(U)\Big),\qquad X=\mu+\sigma z.$$
+
+```{r}
+
+g <- function(x, mu, sigma){
+  z <- (x - mu)/sigma
+  (pi/(2*sigma)) * cos((pi/2)*pnorm(z)) * dnorm(z)
+}
+
+rg <- function(n, mu, sigma){
+  u <- runif(n)
+  mu + sigma*qnorm((2/pi)*asin(u))
+}
+
+integrate(g, -Inf, Inf, mu = 5, sigma = 1.5)
+integrate(g, -Inf, Inf, mu = -5, sigma = 2)
+```
+
+Scenario 1: $\mu=5,\ \sigma=1.5$.
+Scenario 2: $\mu=-5,\ \sigma=2$.
+The red line is the pdf.
+
+```{r}
+sizes <- c(30, 60, 90, 120)
+scen.mu <- c(5, -5)
+scen.sigma <- c(1.5, 2)
+
+my.samples <- list()
+par(mfrow = c(2, 4))
+for(s in 1:2){
+  for(n in sizes){
+    y.sim <- rg(n, scen.mu[s], scen.sigma[s])
+    my.samples[[paste0("s", s, "n", n)]] <- y.sim
+    hist(y.sim, prob = TRUE, col = "lightblue", border = "white",
+         main = paste("Scenario", s, ", n =", n), xlab = "x")
+    curve(g(x, scen.mu[s], scen.sigma[s]), add = TRUE, col = "red", lwd = 2)
+  }
+}
+par(mfrow = c(1, 1))
+```
+
+**when n increases the histogram shape became more closer to the red line (n = 120 is the closest).**
+
+# d) MCMC Simulation and Convergence Diagnostics (rjags):
+
+useing Scenario 1 sample with n = 120 as my observed data:
+
+JAGS has no built in distribution for our pdf, so we use the **zeros trick**.
+If $0\sim \text{Poisson}(\lambda_i)$ then the likelihood of that zero is $e^{-\lambda_i}$.
+
+We set $\lambda_i=-\log L_i+C$ with C a big constant, so the likelihood becomes $L_i\,e^{-C}$.
+This is the same as the likelihood above, because $e^{-C}$ is a constant.
+
+The same model gives us the hypothesis test in part (g) and the prediction in part (f),
+
+Hypothesis testing: Post.Prob.H0 is 1 when µ \<= 3 and 0 otherwise.
+For each draw we get a 0 or a 1, so the average of all draws is P(µ \<= 3 \| x).
+The prior probability P(µ \<= 3) is calculated directly in part (g) with pnorm(3, 0, 100), because our prior is a normal distribution.
+
+Prediction: For each draw of mu and sigma, jags simulates 3 new values and takes their average, called mean_new.
+The 2.5% and 97.5% quantiles of mean_new give the 95% prediction interval.
+
+```{r}
+x <- my.samples[["s1n120"]]
+n <- length(x)
+
+my.model <- "
+model{
+  for(i in 1:n){
+    z[i] <- (x[i] - mu)/sigma
+    logL[i] <- log(pi/2) - log(sigma) + log(max(cos((pi/2)*phi(z[i])), 1e-10)) - 0.5*z[i]^2 - 0.5*log(2*pi)
+    lambda[i] <- -logL[i] + C
+    zeros[i] ~ dpois(lambda[i])
+  }
+
+  # priors
+  mu ~ dnorm(0, 0.0001)        # N(0, sd=100),  useing tau= 0.0001
+  sigma ~ dunif(0.01, 50)
+
+  # hypothesis H0: mu <= 3
+  Post.Prob.H0 <- (mu <= 3)*1.0
+
+  # prediction: 3 new values and their mean
+  for(j in 1:3){
+    u[j] ~ dunif(0, 1)
+    y_new[j] <- mu + sigma*probit((2/pi)*asin(u[j]))
+  }
+  mean_new <- (y_new[1] + y_new[2] + y_new[3])/3
+}"
+
+my.data <- list(n = n, x = x, zeros = rep(0, n), C = 1000, pi = pi)
+
+my.initial <- function(){list(mu = mean(x) + rnorm(1, 0, 0.5), sigma = sd(x)*runif(1, 0.8, 1.2))
+}
+
+my.fit <- jags.model(textConnection(my.model), data = my.data,
+                     inits = my.initial, n.chains = 2, n.adapt = 1000)
+
+
+update(my.fit, 5000) # burn in of 5000
+
+
+my.draws <- coda.samples(my.fit,
+                         variable.names = c("mu", "sigma", "mean_new","Post.Prob.H0"),n.iter = 50000, thin = 1)
+
+summary(my.draws)
+```
+
+## Convergence diagnostics
+
+```{r}
+par(mfrow = c(1, 2))
+traceplot(my.draws[, "mu"], xlab = "iteration", main = "Trace of mu")
+traceplot(my.draws[, "sigma"], xlab = "iteration", main = "Trace of sigma")
+par(mfrow = c(1, 1))
+```
+
+```{r}
+par(mfrow = c(1, 2))
+densplot(my.draws[, "mu"], main = "Posterior density of mu")
+densplot(my.draws[, "sigma"], main = "Posterior density of sigma")
+par(mfrow = c(1, 1))
+```
+
+```{r}
+
+autocorr.plot(my.draws[, c("mu", "sigma")], auto.layout = FALSE)
+
+```
+
+```{r}
+gelman.diag(my.draws[, c("mu", "sigma")])
+gelman.plot(my.draws[, c("mu", "sigma")], auto.layout = FALSE)
+effectiveSize(my.draws[, c("mu", "sigma")])
+```
+
+**In the trace plots, the two chains stay together around the same values and do not go up or down so they mixed well. R is 1 for mu and sigma, which means the two chains, started from different places but give the same answer, so they converged. The autocorrelation goes to 0, so the draws are almost independent. The sample size is about 50,000 very large for both parameters, so we have enough information for accurate results.**
+
+# e) 95% Bayesian Credible Intervals:
+
+```{r}
+post <- as.matrix(my.draws)
+
+# equal tailed intervals
+apply(post[, c("mu", "sigma")], 2, quantile, probs = c(0.025, 0.975))
+
+# HPD intervals
+HPDinterval(my.draws[, c("mu", "sigma")], prob = 0.95)
+```
+
+**Interpretation:** given the data, mu is between 4.781580 and 5.227471 with probability 0.95, and sigma is between 1.297882 and 1.670638 with probability 0.95.
+(The true values in Scenario 1 are $\mu=5$ and $\sigma=1.5$.)
+
+# f) 95% Bayesian prediction interval for the mean of 3 new values:
+
+For each posterior draw of $(\mu,\sigma)$, JAGS simulated three new values and took their average (mean_new).
+The 2.5% and 97.5% quantiles of these averages give the interval.
+
+```{r}
+quantile(post[, "mean_new"], c(0.025, 0.975))
+hist(post[, "mean_new"], breaks = 50, prob = TRUE, col = "lightblue", border = "white",
+     main = "Posterior predictive of the mean of 3 new values", xlab = "mean of 3 new values")
+abline(v = quantile(post[, "mean_new"], c(0.025, 0.975)), col = "red", lwd = 2, lty = 2)
+```
+
+**Interpretation:** with probability 0.95 the average of three future observations is between 2.875426 and 5.674425.
+This interval is wider than the one for mu because it includes the randomness of new data and not only our uncertainty about the parameters.
+
+# g) Bayesian Hypothesis Testing:
+
+$$H_0:\ \mu\le 3\quad\text{vs}\quad H_1:\ \mu>3.$$
+
+```{r}
+Post.H0 <- mean(post[, "Post.Prob.H0"])      # P(mu <= 3 | x)
+Prior.H0 <- pnorm(3, 0, 100)   # P(mu <= 3) under the prior N(0, 100^2)
+Post.H1 <- 1 - Post.H0    # P(mu > 3 | x)
+
+# if no draw is below 3 we use 1/(number of draws) to avoid dividing by zero
+Post.H0.safe <- max(Post.H0, 1/nrow(post))
+BF10 <- ((1 - Post.H0.safe)/Post.H0.safe) / ((1 - Prior.H0)/Prior.H0)
+
+c(Prior.H0 = Prior.H0, Post.Prob.H0 = Post.H0, Post.Prob.H1 = Post.H1, BF10 = BF10)
+```
+
+**Interpretation:** Before the data, $P(\mu>3)$ was 0.488.
+After the data, $P(\mu>3\mid x)=1$, because none of the 100,000 draws of $\mu$ was below 3.
+The Bayes factor is
+
+$$BF_{10}=\frac{P(H_1\mid x)/P(H_0\mid x)}{P(H_1)/P(H_0)}\approx 104{,}903.$$
+
+This is a minimum value, because $P(H_0\mid x)=0$.
+A Bayes factor above 100 is decisive evidence for $H_1$, so we reject $H_0$ and conclude that $\mu>3$.
